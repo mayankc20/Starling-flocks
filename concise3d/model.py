@@ -45,7 +45,7 @@ from scipy.sparse.csgraph import connected_components
 
 PARAMS = dict(
     N=30, G=3,                 # agents, kinds
-    R=40.0,                    # camera range (BL)
+    R=60.0,                    # camera range (BL)
     n=6, w=0.5, delta=0.3,     # partners, heading-vs-bearing weight, attention to other kinds
     lam=50.0,                  # direction bump sharpness
     s_min=0.2, s0=0.5, s_max=1.0, n_speed=17, sig_s=0.06, c0=2.0,   # speed (BL/step): min, cruise, max
@@ -56,9 +56,13 @@ PARAMS = dict(
     kappa_b=3000.0, sigma_r=0.02, m_frames=5, beta=0.2,   # beta: tracker smoothing per frame
     # safety
     d_safe=5.0, r_avoid=10.0, a_avoid=0.0, tau_safe=20.0,     # personal-space cue (a_avoid) off: safety only by absorption
-    horizon=20, buffer=2.0,    # safety look-ahead (steps, 2 s) and extra distance kept (BL)
+    horizon=20, buffer=1.0,    # look-ahead (steps; unused when auto_horizon) and extra distance kept (BL)
     horizon_obs=20,            # look-ahead for the obstacle (steps): the same as for robots
-    eps_mask=0.1,              # softness of the safety mask (BL)
+    auto_horizon=True,         # look-ahead per object from lag + (radius + d_safe) / cruise speed
+    lag=3,                     # steps before a move is reached (= tau_c); see safety_mask
+    eps_mask=0.1,              # softness of the older soft mask (binary_mask=False)
+    reach_only=True,           # absorb moves the vehicle cannot fly soon (turn > r_max*tau_c, pitch beyond limit)
+    binary_mask=True,          # safety as an inside/outside test (hard projector) instead of a soft closest-approach mask              # softness of the safety mask (BL)
     coherent=True,             # one persistent psi per robot (driven, damped Schrodinger); False = fresh psi each step
     gamma_mem=2.5,             # damping rate Gamma (1/s): memory time 1/Gamma = 0.4 s
     D_spread=0.05,             # coherent spreading per step (H_free = -D * Laplacian on direction x speed)
@@ -371,21 +375,51 @@ class Flock:
         P = relh[rows, near].astype(np.float32)                                          # (N, k, 3)
         W0 = vhat[rows, near].astype(np.float32)
         need = np.minimum(p["d_safe"] + p["buffer"], dist[rows, near])
-        items = [(P[:, j], W0[:, j], need[:, j], H) for j in range(k)]
+        if p["auto_horizon"]:
+            # look-ahead = time to reach a move + time to clear the object's path at cruise speed
+            H = int(round(p["lag"] + p["d_safe"] / p["s0"]))
+            Ho = int(round(p["lag"] + (p["obs_radius"] + p["d_safe"]) / p["s0"]))
+        else:
+            Ho = p["horizon_obs"]
+        Dn = np.full(N, p["d_safe"] + p["buffer"], np.float32)                          # safe-sphere radius (robot)
+        items = [(P[:, j], W0[:, j], need[:, j], H, Dn) for j in range(k)]
         if self.obs_c is not None and p["obs_camera"]:
             relo, vo, gapo = self.obs_seen
             needo = p["obs_radius"] + np.minimum(p["d_safe"] + p["buffer"], gapo)
-            items.append((relo.astype(np.float32), vo.astype(np.float32), needo, p["horizon_obs"]))
+            items.append((relo.astype(np.float32), vo.astype(np.float32), needo, Ho, Dn + p["obs_radius"]))
         elif self.obs_c is not None:
             Po = (self.obs_c - self.X).astype(np.float32)
             g_now = np.linalg.norm(Po, axis=1) - p["obs_radius"]
             needo = p["obs_radius"] + np.minimum(p["d_safe"] / 2 + p["buffer"], g_now)
-            items.append((Po, np.broadcast_to(self.obs_v.astype(np.float32), (N, 3)), needo, p["horizon_obs"]))
+            items.append((Po, np.broadcast_to(self.obs_v.astype(np.float32), (N, 3)), needo, p["horizon_obs"], Dn + p["obs_radius"]))
         logm = np.zeros((N,) + C.shape[:2], np.float32)
         reach = (p["s_max"] + p["s_max"]) * H
-        for Pj, Vj, nj, Hj in items:
+        L = p["lag"]
+        for Pj, Vj, nj, Hj, Dj in items:
+            if L:
+                # the robot reaches a move only after the lag L (about the controller time constant): judge each
+                # move from the relative position it will have by then, keeping its present velocity until then
+                Pj = Pj + L * (Vj - self.V.astype(np.float32))
+                Hj = max(Hj - L, 1)
             if (np.linalg.norm(Pj, axis=1) - nj > reach * Hj / H).all():
                 continue                                                                 # nobody can get close in time
+            if p["binary_mask"]:
+                # inside/outside test, no distance minimisation. Dj = radius of the safe sphere around j's centre,
+                # w = own candidate velocity relative to j. A move is unsafe if j is already inside the sphere
+                # (apparent size above a threshold) and the move closes on it, or if w points into j's safe cone
+                # (half-angle asin(Dj / r): a scaled apparent size) and covers the gap r - Dj within the look-ahead.
+                r = np.linalg.norm(Pj, axis=1)
+                bh = Pj / np.maximum(r, 1e-9)[:, None]
+                w = C[None] - Vj[:, None, None, :]                                       # (N, D, S, 3)
+                closing = np.einsum("nc,ndsc->nds", bh, w)                                # speed toward j
+                wn = np.linalg.norm(w, axis=-1)
+                inside = (r < Dj)[:, None, None]
+                cosa = np.sqrt(np.clip(1 - (Dj / np.maximum(r, Dj)) ** 2, 0, 1))[:, None, None]
+                in_cone = closing > wn * cosa
+                soon = wn * (Hj * 1.0) > (r - Dj)[:, None, None]
+                unsafe = np.where(inside, closing > 0, in_cone & soon)
+                logm -= unsafe * (50.0 + 0.01 * np.maximum(closing, 0))                 # M = 0 (e^-50) if unsafe
+                continue
             Wr = Vj[:, None, None, :] - C[None]                                         # (N, D, S, 3) relative velocity
             pw = np.einsum("nc,ndsc->nds", Pj, Wr)
             ww = np.maximum((Wr * Wr).sum(-1), 1e-9)
@@ -393,6 +427,14 @@ class Flock:
             dm = np.linalg.norm(Pj[:, None, None, :] + t[..., None] * Wr, axis=-1)
             z = (dm - nj[:, None, None]) / eps
             logm += -np.logaddexp(0, -z)                                                 # log sigmoid
+        if p["reach_only"]:
+            # moves the vehicle cannot fly soon are not options: a turn larger than r_max * tau_c from the present
+            # heading, or a climb/dive steeper than the pitch limit
+            U = self.V / np.linalg.norm(self.V, axis=1, keepdims=True)
+            turn = np.arccos(np.clip(U @ self.Dc.T, -1, 1))                                 # (N, Dc)
+            reach = np.deg2rad(p["r_max_deg_s"]) * p["tau_c"] * p["dt"]
+            bad = (turn > reach) | (np.abs(self.Dc[:, 2]) > np.sin(np.deg2rad(p["pitch_max_deg"])))[None]
+            logm -= 50.0 * bad[:, :, None]
         return logm[:, self.cmap, :]                                                     # coarse -> fine directions
 
     def safety(self, X, cmd, vhat, dist):
