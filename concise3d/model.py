@@ -55,9 +55,9 @@ PARAMS = dict(
     # camera
     kappa_b=3000.0, sigma_r=0.02, m_frames=5, beta=0.2,   # beta: tracker smoothing per frame
     # safety
-    d_safe=5.0, r_avoid=10.0, a_avoid=3.0, tau_safe=20.0,     # tau_safe in steps (2 s)
-    horizon=10, buffer=1.0,    # safety look-ahead (steps) and extra distance kept (BL)
-    horizon_obs=30,            # look-ahead for the obstacle (steps): it is big and closes fast
+    d_safe=5.0, r_avoid=10.0, a_avoid=0.0, tau_safe=20.0,     # personal-space cue (a_avoid) off: safety only by absorption
+    horizon=20, buffer=2.0,    # safety look-ahead (steps, 2 s) and extra distance kept (BL)
+    horizon_obs=20,            # look-ahead for the obstacle (steps): the same as for robots
     eps_mask=0.1,              # softness of the safety mask (BL)
     coherent=True,             # one persistent psi per robot (driven, damped Schrodinger); False = fresh psi each step
     gamma_mem=2.5,             # damping rate Gamma (1/s): memory time 1/Gamma = 0.4 s
@@ -68,6 +68,8 @@ PARAMS = dict(
     use_override=False,        # old separate look-ahead override on commands (off in the unified model)
     # obstacle
     obs_radius=9.0, obs_speed=0.3, obs_sense=12.0, a_obs=4.0,
+    obs_camera=True,           # obstacle sensed by the camera and treated like a neighbour of radius obs_radius
+                               # (same personal-space cue, same safety factor); False = older special obstacle rule
     n_dir=2000,
 )
 
@@ -139,6 +141,8 @@ class Flock:
         self.fallbacks = 0         # robot-steps in which every state of psi was masked as unsafe
         self.overrides = 0         # robot-steps in which the safety backup replaced the model's command
         self.agent_steps = 0
+        self.oframes = []          # camera frames of the obstacle (obs_camera mode)
+        self.votrack = None
 
     def launch_obstacle(self, ahead=60.0):
         """Place the obstacle `ahead` BL in front of the flock, flying straight at it (head-on)."""
@@ -213,8 +217,36 @@ class Flock:
         ahead = (bn * U[:, None]).sum(2) > 0
         dirs.append(-bn); spds.append(np.where(ahead, p["s_min"], sp[:, None])); amp.append(p["a_avoid"] * g)
 
-        # obstacle (seen by the camera like a big neighbour): steer around, slow down if it is ahead
-        if self.obs_c is not None:
+        # obstacle
+        self.obs_seen = None
+        if self.obs_c is not None and p["obs_camera"]:
+            # sensed like a neighbour: bearing to its centre, range from its apparent size, velocity from frames + IMU
+            rel = self.obs_c - X
+            ro = np.linalg.norm(rel, axis=1)
+            relo = vmf(rel / ro[:, None], p["kappa_b"], rng) * (ro * (1 + p["sigma_r"] * rng.standard_normal(N)))[:, None]
+            self.oframes = (self.oframes + [(relo, V.copy())])[-(p["m_frames"] + 1):]
+            mo = len(self.oframes) - 1
+            ro_h = np.linalg.norm(relo, axis=1)
+            if mo:
+                oldo = self.oframes[0][0]
+                vraw = np.mean([f[1] for f in self.oframes[1:]], axis=0) + (relo - oldo) / mo
+                self.votrack = vraw if self.votrack is None else (1 - p["beta"]) * self.votrack + p["beta"] * vraw
+                vo = self.votrack
+                rdo = (ro_h - np.linalg.norm(oldo, axis=1)) / mo
+            else:
+                vo = np.zeros((N, 3)); rdo = np.zeros(N)       # first frame: assumed at rest
+            gapo = ro_h - p["obs_radius"]                       # range to its surface
+            with np.errstate(divide="ignore", invalid="ignore"):
+                tauo = np.where(rdo < 0, np.maximum(gapo - p["d_safe"], 0) / -rdo, np.inf)
+            go = np.maximum(np.clip((p["r_avoid"] - gapo) / (p["r_avoid"] - p["d_safe"]), 0, 1),
+                            np.clip((p["tau_safe"] - tauo) / p["tau_safe"], 0, 1) * (gapo < p["R"]))
+            bo = unit(relo)
+            aheado = (bo * U).sum(1) > 0
+            dirs.append(-bo[:, None]); spds.append(np.where(aheado, p["s_min"], sp)[:, None])
+            amp.append(p["a_avoid"] * go[:, None])
+            self.obs_seen = (relo, vo, gapo)
+        elif self.obs_c is not None:
+            # older rule (obs_camera=False): true geometry, steer around, slow down if it is ahead
             out = X - self.obs_c
             gap = np.linalg.norm(out, axis=1) - p["obs_radius"]
             nrm = unit(out)
@@ -340,7 +372,11 @@ class Flock:
         W0 = vhat[rows, near].astype(np.float32)
         need = np.minimum(p["d_safe"] + p["buffer"], dist[rows, near])
         items = [(P[:, j], W0[:, j], need[:, j], H) for j in range(k)]
-        if self.obs_c is not None:
+        if self.obs_c is not None and p["obs_camera"]:
+            relo, vo, gapo = self.obs_seen
+            needo = p["obs_radius"] + np.minimum(p["d_safe"] + p["buffer"], gapo)
+            items.append((relo.astype(np.float32), vo.astype(np.float32), needo, p["horizon_obs"]))
+        elif self.obs_c is not None:
             Po = (self.obs_c - self.X).astype(np.float32)
             g_now = np.linalg.norm(Po, axis=1) - p["obs_radius"]
             needo = p["obs_radius"] + np.minimum(p["d_safe"] / 2 + p["buffer"], g_now)
